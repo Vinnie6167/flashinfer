@@ -332,16 +332,22 @@ class ExactModel:
     and ``ex2`` takes ``-inf`` or an integer (``2^n``, flushed to ``+0`` below ``2^-126``). On such inputs the value this
     model returns is the class's output bit for bit, with no reference to a kernel."""
 
-    def __init__(self, q, k, v, ksf, vsf, c, v_scale=1.0):
+    def __init__(self, q, k, v, ksf, vsf, c, v_scale=1.0, sink=-math.inf):
         self.q, self.k, self.v = q, k, v  # [D], [L][D], [L][D] Python floats
         self.ksf, self.vsf, self.c, self.v_scale = ksf, vsf, c, v_scale
+        self.sink = sink  # the row's sink logit (read by the sink member's terms only)
         self._steps = {}
 
     def const(self, x):
         return float(x)
 
     def sym(self, name):
-        return {"c": self.c, "nc": -self.c, "v_scale": self.v_scale}[name]
+        return {
+            "c": self.c,
+            "nc": -self.c,
+            "v_scale": self.v_scale,
+            "sink": self.sink,
+        }[name]
 
     add = staticmethod(exact.add)
     mul = staticmethod(exact.mul)
@@ -1601,8 +1607,6 @@ def test_run_refusals(kind):
         run_kv(k.view(torch.uint8), v.view(torch.uint8), kv_cache_sf=sf)
     with _unsupported():
         run_kv(k, v.view(E5), kv_cache_sf=sf)
-    with _unsupported():
-        run(kv_cache_sf=sf, return_lse=True)
     # an output that shares bytes with a scale tensor
     arena = torch.zeros(pr.q.numel() // 2 + ksf.numel() + 64, device=dev)
     out = arena[: pr.q.numel() // 2].view(BF16).view(pr.q.shape)

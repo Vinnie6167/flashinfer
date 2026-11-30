@@ -122,13 +122,25 @@ def _attention_kv_fmt(kv_dtype: Union[torch.dtype, str, None]) -> str:
 def _attention_fingerprint(
     head_dim: int,
     causal: Optional[bool] = None,
+    lse_base: Optional[str] = None,
+    sinks: bool = False,
     kv_dtype: Union[torch.dtype, str, None] = None,
     use_token_head_sf: bool = False,
 ) -> str:
     """The attention class at ``head_dim`` under a mask mode and a KV cache format; ``causal=None`` is the causal class (the
-    decode wrapper's ``is_causal=None``), never a truth value."""
-    from ..attention.batch_invariant.spec import TH_KV_FMTS, spec_fingerprint
+    decode wrapper's ``is_causal=None``), never a truth value. ``lse_base`` / ``sinks`` name the class's LSE and sink
+    members, which exist in both modes and for every cache format with a receipt each."""
+    from ..attention.batch_invariant.spec import (
+        TH_KV_FMTS,
+        lse_fingerprint,
+        sink_fingerprint,
+        spec_fingerprint,
+    )
 
+    if not isinstance(sinks, bool):
+        raise ValueError(
+            f"sinks names the sink member of the class: True or False, got {sinks!r}"
+        )
     kv_fmt = _attention_kv_fmt(kv_dtype)
     if kv_fmt in TH_KV_FMTS:
         use_token_head_sf = True
@@ -139,9 +151,12 @@ def _attention_fingerprint(
                 f"torch.float8_e5m2 (the per-(token, head)-scale classes are fp8 classes), not {kv_dtype!r}"
             )
         kv_fmt += "th"
-    return spec_fingerprint(
-        head_dim, causal=True if causal is None else bool(causal), kv_fmt=kv_fmt
-    )
+    causal = True if causal is None else bool(causal)
+    if lse_base is not None:
+        return lse_fingerprint(head_dim, lse_base, sinks, causal=causal, kv_fmt=kv_fmt)
+    if sinks:
+        return sink_fingerprint(head_dim, causal=causal, kv_fmt=kv_fmt)
+    return spec_fingerprint(head_dim, causal=causal, kv_fmt=kv_fmt)
 
 
 #: The prefill wrappers' ``plan()`` defaults to ``causal=False``, which runs the non-causal class: their receipt has no
@@ -251,7 +266,7 @@ def _moe_class_terms(
     ``spec.RoutingMethod``; ``act`` an ``ActivationConfig`` of the layer (its scalars are the class's parameters),
     ``"swiglu"`` / ``"relu2"`` (the default gated / ungated chains), or a chain name of ``spec.ACTS`` / ``spec.UNGATED_ACTS``
     with ``params`` (and ``gated`` for the names in both tables). The receipt names a class some layer can build: the
-    runners' bounds and group rule apply here as ``ValueError``.
+    runners' bounds, group rule and Llama4 top-1 rule apply here as ``ValueError``.
     """
     # absolute on purpose: the JIT cache keys follow relative imports, and the MoE specification is not part of the GEMM
     # modules' closures
@@ -275,6 +290,12 @@ def _moe_class_terms(
                 f"the batch-invariant MoE classes do not implement routing method {method!r}"
             )
         rm = spec.METHOD_OF_FLASHINFER[method]
+        if method is RoutingMethodType.Llama4 and top_k != 1:
+            # the runner's rule (`runner.routing_term`): the method is the top-1 of the logits with its sigmoid as the weight
+            raise ValueError(
+                f"fingerprint({op!r}): Llama4 routing takes top_k = 1 (the top-1 of the logits with its sigmoid as the "
+                f"weight; TopKSigmoid for top_k {top_k})"
+            )
     elif isinstance(method, str):
         rm = spec.method_named(method)
     elif isinstance(method, spec.RoutingMethod):
@@ -382,6 +403,122 @@ def _moe_fp8_fingerprint(
         topk_group,
     )
     return spec_fingerprint_fp8(H, I, top_k, num_experts, rm, name, params, gated)
+
+
+def _moe_nvfp4_fingerprint(
+    H: int,
+    I: int,
+    top_k: int,
+    num_experts: int,
+    method: object = "Renormalize",
+    act: object = "swiglu",
+    params: Sequence[Optional[float]] = (),
+    gated: Optional[bool] = None,
+    arch=None,
+    intermediate: str = "per_token",
+    n_group: Optional[int] = None,
+    topk_group: Optional[int] = None,
+) -> str:
+    """The NVFP4 (W4A4) MoE classes behind ``MoELayer`` with ``BatchInvariantFp4Config`` (the NVFP4 x NVFP4 pair): the
+    dimensions of :func:`_moe_class_terms` (the routing method with ``DeepSeekV3``'s groups, the activation with its scalars
+    and gating) under the same bounds; ``arch`` (an architecture family, a compute capability or a device; the current CUDA
+    device by default) selects the instruction class of each expert weight shape (the sm_107 K = 128 step on SM107 for the
+    unsplit shapes, the K = 64 step elsewhere): the architecture family is a dimension of the class (SM100 and SM103 are one
+    family); ``intermediate`` the
+    intermediate's quantization class (``per_token`` / ``static``)."""
+    from flashinfer.fused_moe.batch_invariant.api_fp4 import (
+        ALIGN_FP4,
+        NVFP4,
+        check_shape_fp4,
+        expert_classes,
+    )
+    from flashinfer.fused_moe.batch_invariant.spec_nvfp4 import spec_fingerprint_nvfp4
+
+    for dim, value in (("H", H), ("I", I)):
+        if value <= 0 or value % ALIGN_FP4:
+            raise ValueError(
+                f"fingerprint('fused_moe_nvfp4'): {dim} {value} must be a positive multiple of {ALIGN_FP4} "
+                "(the class's packed fp4 row alignment: whole scale-factor column groups)"
+            )
+    rm, name, params, gated = _moe_class_terms(
+        "fused_moe_nvfp4",
+        top_k,
+        num_experts,
+        method,
+        act,
+        params,
+        gated,
+        n_group,
+        topk_group,
+    )
+    # the class's complete shape rule (the layer's): a shape the runner refuses has no fingerprint
+    check_shape_fp4(NVFP4, H, I, num_experts, top_k, bool(gated))
+    family = _mx_family(arch, "fused_moe_nvfp4")
+    return spec_fingerprint_nvfp4(
+        H,
+        I,
+        top_k,
+        num_experts,
+        rm,
+        name,
+        params,
+        gated,
+        expert_classes(H, I, family, bool(gated)),
+        intermediate=intermediate,
+    )
+
+
+def _moe_mxfp4_fingerprint(
+    H: int,
+    I: int,
+    top_k: int,
+    num_experts: int,
+    method: object = "Renormalize",
+    act: object = "swiglu",
+    params: Sequence[Optional[float]] = (),
+    gated: Optional[bool] = None,
+    arch=None,
+    n_group: Optional[int] = None,
+    topk_group: Optional[int] = None,
+) -> str:
+    """The MXFP4 MoE classes behind ``MoELayer`` with ``BatchInvariantFp4Config`` (the MXFP4 x MXFP4 pair: UE8M0 block scales
+    on both operands, no global or per-token scale): the dimensions of :func:`_moe_class_terms` under the same bounds;
+    ``arch`` (an architecture family, a compute capability or a device; the current CUDA device by default) selects the
+    instruction class of the expert GEMMs (the sm_107 K = 128 step on SM107, the K = 64 step elsewhere): the architecture is
+    a dimension of the class."""
+    from flashinfer.fused_moe.batch_invariant.api_fp4 import (
+        ALIGN_FP4,
+        MXFP4,
+        check_shape_fp4,
+    )
+    from flashinfer.fused_moe.batch_invariant.spec_mxfp4 import (
+        expert_classes_mx,
+        spec_fingerprint_mxfp4,
+    )
+
+    for dim, value in (("H", H), ("I", I)):
+        if value <= 0 or value % ALIGN_FP4:
+            raise ValueError(
+                f"fingerprint('fused_moe_mxfp4'): {dim} {value} must be a positive multiple of {ALIGN_FP4} "
+                "(the class's packed fp4 row alignment: whole scale blocks)"
+            )
+    rm, name, params, gated = _moe_class_terms(
+        "fused_moe_mxfp4",
+        top_k,
+        num_experts,
+        method,
+        act,
+        params,
+        gated,
+        n_group,
+        topk_group,
+    )
+    # the class's complete shape rule (the layer's): a shape the runner refuses has no fingerprint
+    check_shape_fp4(MXFP4, H, I, num_experts, top_k, bool(gated))
+    family = _mx_family(arch, "fused_moe_mxfp4")
+    return spec_fingerprint_mxfp4(
+        H, I, top_k, num_experts, rm, name, params, gated, expert_classes_mx(family)
+    )
 
 
 def _megamoe_bf16_fingerprint(
@@ -669,7 +806,9 @@ CLASSES: Dict[str, ClassInfo] = {
     # on its KV position, its head and the window alone, under the non-causal class (`causal=False`) on its request's key count
     # and its head alone; prefill and decode (and the paged and ragged KV layouts) are one class per mode. The mode is a fixed
     # dimension of the prefill wrappers' receipt (their plan() defaults to the non-causal class) and optional for the decode
-    # wrapper, whose default (a single token per request, or `is_causal=None`) is the causal class. The KV cache dtype is an optional
+    # wrapper, whose default (a single token per request, or `is_causal=None`) is the causal class. `lse_base` names the
+    # class's LSE member (`return_lse=True`), a receipt of its own per head dim, mode and base; `sinks=True` names the sink
+    # member (a call with attention sinks), with its own output and LSE receipts in each mode. The KV cache dtype is an optional
     # dimension: bf16 (the default) names the bf16 class, torch.float8_e4m3fn / torch.float8_e5m2 the fp8-KV classes
     # (attention.e4m3kv / attention.e5m2kv: exactly widened fp8 leaves, the key scale inside the log2 constant, one mul by the
     # value scale before the conversion) and torch.uint8 the NVFP4-KV class (attention.nvfp4kv: e2m1 values times their e4m3
@@ -677,25 +816,25 @@ CLASSES: Dict[str, ClassInfo] = {
     # per-(token, head)-scale classes (attention.e4m3kv_th / attention.e5m2kv_th: exactly widened fp8 leaves, each key's score
     # multiplied by its key scale before the softmax step and each key's probability by its value scale before the bf16
     # rounding of the PV operand, under the bf16 class's constant and epilogue)
-    # -- each format under either mask mode
+    # -- each format under either mask mode, with the LSE and sink members of its own
     "BatchDecodeWithPagedKVCacheWrapper": ClassInfo(
         "attention.bf16",
         ("head_dim",),
         _attention_fingerprint,
-        ("causal", "kv_dtype", "use_token_head_sf"),
+        ("causal", "lse_base", "sinks", "kv_dtype", "use_token_head_sf"),
     ),
     "BatchPrefillWithPagedKVCacheWrapper": ClassInfo(
         "attention.bf16",
         ("head_dim", "causal"),
         _attention_fingerprint,
-        ("kv_dtype", "use_token_head_sf"),
+        ("lse_base", "sinks", "kv_dtype", "use_token_head_sf"),
         note=_PREFILL_CAUSAL_NOTE,
     ),
     "BatchPrefillWithRaggedKVCacheWrapper": ClassInfo(
         "attention.bf16",
         ("head_dim", "causal"),
         _attention_fingerprint,
-        ("kv_dtype", "use_token_head_sf"),
+        ("lse_base", "sinks", "kv_dtype", "use_token_head_sf"),
         note=_PREFILL_CAUSAL_NOTE,
     ),
     # the unified MoE layer with `BatchInvariantFp8PerTensorConfig`: the same dimensions as `fused_moe`; the static per-tensor
@@ -705,6 +844,32 @@ CLASSES: Dict[str, ClassInfo] = {
         ("H", "I", "top_k", "num_experts"),
         _moe_fp8_fingerprint,
         ("method", "act", "params", "gated", "n_group", "topk_group"),
+    ),
+    # the unified MoE layer with `BatchInvariantFp4Config` (the NVFP4 x NVFP4 pair: NVFP4 experts, per-token NVFP4
+    # activations): the dimensions of the bf16 MoE classes plus the architecture (the instruction class of each expert
+    # weight shape)
+    "fused_moe_nvfp4": ClassInfo(
+        "moe.nvfp4",
+        ("H", "I", "top_k", "num_experts"),
+        _moe_nvfp4_fingerprint,
+        (
+            "method",
+            "act",
+            "params",
+            "gated",
+            "arch",
+            "intermediate",
+            "n_group",
+            "topk_group",
+        ),
+    ),
+    # the MXFP4 x MXFP4 pair of the same backend (UE8M0 block scales on both operands: no global or per-token scale, no
+    # static-intermediate class)
+    "fused_moe_mxfp4": ClassInfo(
+        "moe.mxfp4",
+        ("H", "I", "top_k", "num_experts"),
+        _moe_mxfp4_fingerprint,
+        ("method", "act", "params", "gated", "arch", "n_group", "topk_group"),
     ),
 }
 
@@ -807,7 +972,15 @@ def fingerprint(op: str, **dims) -> str:
     optional: omitted or ``None`` is the causal class, as ``is_causal=None`` is in its ``plan()``, and a single-token decode
     step is the causal class whatever ``is_causal`` says. The sliding window (``window_left``) is a per-call input of the
     causal class, like the KV position: the receipt is the digest of the class's no-window sample row and covers windowed
-    calls too.
+    calls too. The optional ``lse_base`` (``"log2"`` or ``"ln"``) names the LSE member the wrappers return with
+    ``return_lse=True`` -- ``add.rn(mul.rn(m, c), lg2.approx.ftz(l))`` of the row's final maximum and sum, times
+    ``fp32(ln 2)`` in base e -- with its own receipt per head dim, mode and base; the receipt without it is the attention
+    output's and does not depend on whether the LSE is requested. The optional ``sinks=True`` names the sink member, the
+    class of a call with attention sinks (one more merge per row, of its final state with a virtual key of the head's sink
+    logit: ``attn-bf16-d<D>-sink-...``, and with ``lse_base`` the LSE that includes the sink); the sink values are per-call
+    inputs, and the receipts without ``sinks`` are those of calls without sinks. Both members exist in both mask modes;
+    the mode precedes the members in the name (``attn-bf16-d<D>-nc-lse-<base>-...``, ``attn-bf16-d<D>-nc-sink-...``,
+    ``attn-bf16-d<D>-nc-sink-lse-<base>-...``).
     The optional ``kv_dtype`` names the KV cache format: ``torch.bfloat16`` (the default) is the bf16 class,
     ``torch.float8_e4m3fn`` / ``torch.float8_e5m2`` the fp8-KV classes (``attn-e4m3kv-d...`` / ``attn-e5m2kv-d...``: the fp8
     keys and values widened to bf16 exactly at every leaf, the per-tensor ``k_scale`` inside the one binary32 constant ``c =
@@ -820,6 +993,10 @@ def fingerprint(op: str, **dims) -> str:
     v_sf[j, kv_head]))`` while the row sum adds the unscaled ``p_j``; ``c`` and the epilogue are the bf16 class's. The scale
     tensors' values, like the cache, are inputs. Every KV cache format has both mask modes: ``causal=False`` with a
     ``kv_dtype`` names that format's non-causal class (``attn-e4m3kv-d<D>-nc-*`` and so on).
+    The LSE and sink members exist for every KV cache format: ``lse_base`` / ``sinks=True`` together with a ``kv_dtype``
+    name that format's members (``attn-<kv>-d<D>-[nc-][sink-]lse-<base>-...``, ``attn-<kv>-d<D>-[nc-]sink-...``). The LSE is
+    that of the scaled scores (the key scale is inside ``c``, or per key in the token-head-scale classes) and no value
+    scale enters it; the sink is a key of zero value, so the value scale multiplies the output after the sink's normaliser.
 
     >>> fingerprint("mm_bf16", N=4096, K=4096)  # doctest: +SKIP
     'gemm-bf16-kfold-...'
@@ -847,6 +1024,10 @@ def fingerprint(op: str, **dims) -> str:
     'kda-bf16-c16-engine-...'
     >>> fingerprint("fused_moe_fp8", H=2048, I=768, top_k=8, num_experts=128)  # doctest: +SKIP
     'moe-...'
+    >>> fingerprint("BatchPrefillWithPagedKVCacheWrapper", head_dim=128, lse_base="ln")  # doctest: +SKIP
+    'attn-bf16-d128-lse-ln-...'
+    >>> fingerprint("BatchDecodeWithPagedKVCacheWrapper", head_dim=64, sinks=True)  # doctest: +SKIP
+    'attn-bf16-d64-sink-...'
 
     ``fused_moe_fp8`` takes the dimensions of ``fused_moe`` for the fp8 per-tensor classes ``moe.e4m3.<act>`` behind
     ``BatchInvariantFp8PerTensorConfig``: the fp8 GEMM folds at ``K = H`` and ``K = I``, the fused e4m3 quantization of the
