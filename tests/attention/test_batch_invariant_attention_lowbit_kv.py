@@ -59,10 +59,20 @@ class LowbitProblem:
         self.v_scale = spec.to_f32(
             pr.v_nhd.float().abs().amax().item() / FP8_MAX[dtype] / scale_jitter
         )
-        self.k_nhd = (pr.k_nhd.float() / self.k_scale).to(dtype)
-        self.v_nhd = (pr.v_nhd.float() / self.v_scale).to(dtype)
-        self.k_rag = (pr.k_rag.float() / self.k_scale).to(dtype)
-        self.v_rag = (pr.v_rag.float() / self.v_scale).to(dtype)
+        # a scale below amax / max (``scale_jitter`` other than 1) puts the largest values past the format's range: they
+        # saturate at its largest finite value, as a quantizer does, so the cache holds finite codes only (an unclamped e5m2
+        # conversion would store infinities, which the classes are not stated for)
+        lim = FP8_MAX[dtype]
+
+        def quantize(x, scale):
+            return (x.float() / scale).clamp(-lim, lim).to(dtype)
+
+        self.k_nhd = quantize(pr.k_nhd, self.k_scale)
+        self.v_nhd = quantize(pr.v_nhd, self.v_scale)
+        self.k_rag = quantize(pr.k_rag, self.k_scale)
+        self.v_rag = quantize(pr.v_rag, self.v_scale)
+        for t in (self.k_nhd, self.v_nhd, self.k_rag, self.v_rag):
+            assert torch.isfinite(t.float()).all()
 
     def cache(self, layout):
         if layout == "NHD":
@@ -386,6 +396,12 @@ def test_bf16_class_over_the_widened_cache_is_the_placement_oracle(D, dtype):
         kv_data_type=torch.bfloat16,
     )
     want = wb.run(pr.q, w.cache("NHD"))
+    # the oracle compares numbers: the jittered value scale saturates the largest values instead of overflowing the format
+    assert (
+        torch.isfinite(w.k_nhd.float()).all() and torch.isfinite(w.v_nhd.float()).all()
+    )
+    assert (lp.v_nhd.float().abs() == FP8_MAX[dtype]).any()
+    assert torch.isfinite(want.float()).all()
     assert torch.equal(bits(got), bits(want))
     # a tensor-valued k_scale (as the wrappers accept) is the same input
     got_t = wp.run(
