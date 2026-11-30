@@ -181,7 +181,7 @@ class Case:
             return src
         return {n: t.transpose(*axes).contiguous() for n, t in src.items()}
 
-    def paged(self, layout="NHD", causal=False, unit=False, **plan):
+    def paged(self, layout="NHD", causal=False, unit=False, run=None, **plan):
         pr = self.pr
         w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
             workspace(pr.device), layout, batch_invariant=True
@@ -200,9 +200,13 @@ class Case:
             **plan,
         )
         t = self._views(self.pool, layout, (1, 2))
-        return w.run(pr.q, (t["k"], t["v"]), **self.run_kw(t, unit))
+        return w.run(pr.q, (t["k"], t["v"]), **self.run_kw(t, unit), **(run or {}))
 
-    def ragged(self, layout="NHD", causal=False, unit=False, **plan):
+    def ragged(
+        self, layout="NHD", causal=False, unit=False, run=None, sinks=None, **plan
+    ):
+        """``run``: further ``run()`` keywords (the LSE); ``sinks``: set on the wrapper as ``_sinks``, where the ragged
+        ``run()`` reads them."""
         pr = self.pr
         w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
             workspace(pr.device), layout, batch_invariant=True
@@ -218,9 +222,13 @@ class Case:
             **plan,
         )
         t = self._views(self.rag, layout, (0, 1))
-        return w.run(pr.q, t["k"], t["v"], **self.run_kw(t, unit))
+        if sinks is not None:
+            w._sinks = sinks
+        return w.run(pr.q, t["k"], t["v"], **self.run_kw(t, unit), **(run or {}))
 
-    def decode(self, q_len, layout="NHD", is_causal=False, unit=False, **plan):
+    def decode(
+        self, q_len, layout="NHD", is_causal=False, unit=False, run=None, **plan
+    ):
         """The decode wrapper on the LAST ``q_len`` tokens of every request; returns the output and those query rows."""
         pr = self.pr
         rows = last_rows(pr, q_len)
@@ -241,7 +249,12 @@ class Case:
             **plan,
         )
         t = self._views(self.pool, layout, (1, 2))
-        out = w.run(pr.q[rows].contiguous(), (t["k"], t["v"]), **self.run_kw(t, unit))
+        out = w.run(
+            pr.q[rows].contiguous(),
+            (t["k"], t["v"]),
+            **self.run_kw(t, unit),
+            **(run or {}),
+        )
         return out, rows
 
     # -------------------------------------------------------------------------------------------------- the oracles
